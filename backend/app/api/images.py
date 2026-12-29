@@ -5,6 +5,7 @@ from pathlib import Path
 
 from fastapi import APIRouter, Depends, Query, HTTPException, UploadFile, File, Form
 from sqlalchemy import select, func, exists
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 import json
@@ -319,6 +320,16 @@ def _extract_collection_name(relative_path: str) -> str | None:
     return None
 
 
+async def _wait_for_row(db: AsyncSession, query, attempts: int = 25, delay_s: float = 0.02):
+    """Re-read a row created by a concurrent request after a unique-constraint conflict."""
+    for _ in range(attempts):
+        row = (await db.execute(query)).scalars().first()
+        if row is not None:
+            return row
+        await asyncio.sleep(delay_s)
+    raise RuntimeError("Concurrent insert did not become visible")
+
+
 async def _get_or_create_camera(db: AsyncSession, name: str, cache: dict[str, int]) -> int:
     """Find or create a Camera by name, using a local cache to avoid repeated queries."""
     if name in cache:
@@ -328,8 +339,14 @@ async def _get_or_create_camera(db: AsyncSession, name: str, cache: dict[str, in
         cache[name] = row.id
         return row.id
     cam = Camera(name=name)
-    db.add(cam)
-    await db.flush()
+    try:
+        async with db.begin_nested():
+            db.add(cam)
+            await db.flush()
+    except IntegrityError:
+        row = await _wait_for_row(db, select(Camera).where(Camera.name == name))
+        cache[name] = row.id
+        return row.id
     cache[name] = cam.id
     return cam.id
 
@@ -375,8 +392,14 @@ async def _get_or_create_collection(db: AsyncSession, name: str, cache: dict[str
         cache[name] = row.id
         return row.id
     col = Collection(name=name, folder_path=name)
-    db.add(col)
-    await db.flush()
+    try:
+        async with db.begin_nested():
+            db.add(col)
+            await db.flush()
+    except IntegrityError:
+        row = await _wait_for_row(db, select(Collection).where(Collection.name == name))
+        cache[name] = row.id
+        return row.id
     cache[name] = col.id
     return col.id
 
@@ -392,11 +415,15 @@ async def _ensure_deployment(
     key = (camera_id, collection_id)
     if key in cache:
         return cache[key]
-    q = select(Deployment).where(
-        Deployment.camera_id == camera_id,
-        Deployment.collection_id == collection_id if collection_id else Deployment.collection_id.is_(None),
+    q = (
+        select(Deployment)
+        .where(
+            Deployment.camera_id == camera_id,
+            Deployment.collection_id == collection_id if collection_id else Deployment.collection_id.is_(None),
+        )
+        .order_by(Deployment.id)
     )
-    row = (await db.execute(q)).scalar_one_or_none()
+    row = (await db.execute(q)).scalars().first()
     if row:
         if coords:
             row.latitude = coords["latitude"]
@@ -409,8 +436,14 @@ async def _ensure_deployment(
         latitude=coords["latitude"] if coords else None,
         longitude=coords["longitude"] if coords else None,
     )
-    db.add(dep)
-    await db.flush()
+    try:
+        async with db.begin_nested():
+            db.add(dep)
+            await db.flush()
+    except IntegrityError:
+        row = await _wait_for_row(db, q)
+        cache[key] = row.id
+        return row.id
     cache[key] = dep.id
     return dep.id
 

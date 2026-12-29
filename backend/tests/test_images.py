@@ -1,10 +1,27 @@
 """Tests for image listing, detail, and upload endpoints."""
+import asyncio
 import io
-import pytest
-from httpx import AsyncClient
-from sqlalchemy.ext.asyncio import AsyncSession
+import json
+import shutil
+import tempfile
+from pathlib import Path
 
+import pytest
+from httpx import ASGITransport, AsyncClient
+from sqlalchemy import func, select, text
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+
+from backend.app.config import settings
+from backend.app.db.base import Base
+from backend.app.db.session import get_db
+from backend.app.main import app
+from backend.app.models.camera import Camera
+from backend.app.models.collection import Collection
+from backend.app.models.deployment import Deployment
+from backend.app.models.image import Image
 from backend.app.models.individual import Individual
+from backend.app.models.user import User
+from backend.app.utils.auth_utils import hash_password
 from backend.tests.conftest import auth_header
 
 
@@ -142,3 +159,150 @@ async def test_upload_bad_format(client: AsyncClient, test_user):
         headers=auth_header(test_user),
     )
     assert resp.status_code == 400
+
+
+def _jpeg_bytes() -> io.BytesIO:
+    return io.BytesIO(b"\xff\xd8\xff\xe0" + b"\x00" * 100)
+
+
+async def _upload_camera_folder(
+    client: AsyncClient,
+    user,
+    collection: str,
+    camera: str,
+    filename: str,
+):
+    return await client.post(
+        "/api/images/upload-batch",
+        files=[("files", (filename, _jpeg_bytes(), "image/jpeg"))],
+        data={
+            "relative_paths": json.dumps([f"{collection}/{camera}/{filename}"]),
+            "camera_coordinates": json.dumps({camera: {"latitude": -35.0, "longitude": 150.0}}),
+        },
+        headers=auth_header(user),
+    )
+
+
+def _cleanup_upload_tree(collection: str) -> None:
+    path = Path(settings.STORAGE_ROOT) / "uploads" / collection
+    if path.exists():
+        shutil.rmtree(path, ignore_errors=True)
+
+
+@pytest.mark.asyncio
+async def test_upload_batch_creates_one_deployment(client: AsyncClient, test_user, db: AsyncSession):
+    collection = "DeployOnceCollection"
+    camera = "DeployCam1"
+    try:
+        resp = await _upload_camera_folder(client, test_user, collection, camera, "one.jpg")
+        assert resp.status_code == 200
+        await db.commit()
+        cam = (await db.execute(select(Camera).where(Camera.name == camera))).scalar_one()
+        coll = (await db.execute(select(Collection).where(Collection.name == collection))).scalar_one()
+        count = (
+            await db.execute(
+                select(func.count(Deployment.id)).where(
+                    Deployment.camera_id == cam.id,
+                    Deployment.collection_id == coll.id,
+                )
+            )
+        ).scalar()
+        assert count == 1
+    finally:
+        _cleanup_upload_tree(collection)
+
+
+@pytest.mark.asyncio
+async def test_upload_batch_survives_duplicate_deployments(client: AsyncClient, test_user, db: AsyncSession):
+    """Leftover duplicate deployments must not crash later uploads for that camera."""
+    collection = "DupDeployCollection"
+    camera = "DupDeployCam"
+    try:
+        first = await _upload_camera_folder(client, test_user, collection, camera, "first.jpg")
+        assert first.status_code == 200
+        await db.commit()
+
+        cam = (await db.execute(select(Camera).where(Camera.name == camera))).scalar_one()
+        coll = (await db.execute(select(Collection).where(Collection.name == collection))).scalar_one()
+        await db.execute(text("DROP INDEX IF EXISTS uq_deployments_camera_collection"))
+        db.add(Deployment(camera_id=cam.id, collection_id=coll.id, latitude=-35.0, longitude=150.0))
+        await db.commit()
+
+        second = await _upload_camera_folder(client, test_user, collection, camera, "second.jpg")
+        assert second.status_code == 200
+        await db.commit()
+        images = (
+            await db.execute(select(func.count(Image.id)).where(Image.camera_id == cam.id))
+        ).scalar()
+        assert images == 2
+    finally:
+        _cleanup_upload_tree(collection)
+
+
+@pytest.mark.asyncio
+async def test_concurrent_batch_uploads_share_one_deployment():
+    """File-backed SQLite is required: in-memory StaticPool cannot host two writers."""
+    collection = "ConcurrentDeployCollection"
+    camera = "ConcurrentDeployCam"
+    tmp = tempfile.mkdtemp(prefix="deploy-race-")
+    db_path = Path(tmp) / "race.db"
+    engine = create_async_engine(f"sqlite+aiosqlite:///{db_path.as_posix()}", echo=False)
+    Session = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
+
+    async def override_get_db():
+        async with Session() as session:
+            try:
+                yield session
+                await session.commit()
+            except Exception:
+                await session.rollback()
+                raise
+            finally:
+                await session.close()
+
+    previous_override = app.dependency_overrides.get(get_db)
+    app.dependency_overrides[get_db] = override_get_db
+    try:
+        async with engine.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+        async with Session() as db:
+            user = User(
+                email="race@example.com",
+                hashed_password=hash_password("password123"),
+                role="reviewer",
+            )
+            db.add_all([user, Camera(name=camera), Collection(name=collection, folder_path=collection)])
+            await db.commit()
+            await db.refresh(user)
+
+        transport = ASGITransport(app=app)
+        async with AsyncClient(transport=transport, base_url="http://test") as client:
+            first, second = await asyncio.gather(
+                _upload_camera_folder(client, user, collection, camera, "a.jpg"),
+                _upload_camera_folder(client, user, collection, camera, "b.jpg"),
+            )
+            assert first.status_code == 200, first.text
+            assert second.status_code == 200, second.text
+            follow = await _upload_camera_folder(client, user, collection, camera, "c.jpg")
+            assert follow.status_code == 200, follow.text
+
+        async with Session() as db:
+            cam = (await db.execute(select(Camera).where(Camera.name == camera))).scalar_one()
+            coll = (await db.execute(select(Collection).where(Collection.name == collection))).scalar_one()
+            dep_count = (
+                await db.execute(
+                    select(func.count(Deployment.id)).where(
+                        Deployment.camera_id == cam.id,
+                        Deployment.collection_id == coll.id,
+                    )
+                )
+            ).scalar()
+            assert dep_count == 1
+    finally:
+        if previous_override is not None:
+            app.dependency_overrides[get_db] = previous_override
+        else:
+            app.dependency_overrides.pop(get_db, None)
+        await engine.dispose()
+        shutil.rmtree(tmp, ignore_errors=True)
+        _cleanup_upload_tree(collection)
