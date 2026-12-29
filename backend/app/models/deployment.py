@@ -1,5 +1,5 @@
 """Deployment model — a camera placed at a location for a specific date range."""
-from sqlalchemy import Column, Integer, String, Date, Float, Boolean, ForeignKey, DateTime
+from sqlalchemy import Column, Integer, String, Date, Float, Boolean, ForeignKey, DateTime, Index, text
 from sqlalchemy.orm import relationship
 from datetime import datetime, timezone
 from backend.app.db.base import Base
@@ -7,6 +7,25 @@ from backend.app.db.base import Base
 
 class Deployment(Base):
     __tablename__ = "deployments"
+    __table_args__ = (
+        # SQLite UNIQUE treats NULLs as distinct, so collection-backed and
+        # collection-less deployments need separate partial unique indexes.
+        Index(
+            "uq_deployments_camera_collection",
+            "camera_id",
+            "collection_id",
+            unique=True,
+            sqlite_where=text("collection_id IS NOT NULL"),
+            postgresql_where=text("collection_id IS NOT NULL"),
+        ),
+        Index(
+            "uq_deployments_camera_null_collection",
+            "camera_id",
+            unique=True,
+            sqlite_where=text("collection_id IS NULL"),
+            postgresql_where=text("collection_id IS NULL"),
+        ),
+    )
 
     id = Column(Integer, primary_key=True, index=True)
     camera_id = Column(Integer, ForeignKey("cameras.id"), nullable=False, index=True)

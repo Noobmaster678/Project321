@@ -46,12 +46,46 @@ async def _sqlite_ensure_columns(conn) -> None:
         return
 
 
+async def _sqlite_ensure_deployment_uniqueness(conn) -> None:
+    """Keep one deployment per camera+collection so later uploads and RAI stay consistent."""
+    url = str(engine.url)
+    if not url.startswith("sqlite"):
+        return
+    try:
+        await conn.exec_driver_sql(
+            """
+            DELETE FROM deployments
+            WHERE id NOT IN (
+                SELECT MIN(id) FROM deployments GROUP BY camera_id, collection_id
+            )
+            """
+        )
+        await conn.exec_driver_sql(
+            """
+            CREATE UNIQUE INDEX IF NOT EXISTS uq_deployments_camera_collection
+            ON deployments(camera_id, collection_id)
+            WHERE collection_id IS NOT NULL
+            """
+        )
+        await conn.exec_driver_sql(
+            """
+            CREATE UNIQUE INDEX IF NOT EXISTS uq_deployments_camera_null_collection
+            ON deployments(camera_id)
+            WHERE collection_id IS NULL
+            """
+        )
+    except Exception:
+        # If the table does not exist yet, create_all already ran or will create it.
+        return
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """Create database tables on startup."""
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
         await _sqlite_ensure_columns(conn)
+        await _sqlite_ensure_deployment_uniqueness(conn)
     yield
     await engine.dispose()
 
